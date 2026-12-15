@@ -1,0 +1,21 @@
+# Secrets, keys, and generated client files. Never commit these.
+*.env
+secrets.env
+cloudflare.env
+**/deploy_key
+**/deploy_key.pub
+*.pem
+*.key
+id_rsa
+id_ed25519
+known_hosts
+vpn-clients/
+*.png
+*-shadowrocket.txt
+
+# Local backups and editor junk
+*.bak
+.DS_Store
+*.swp
+__pycache__/
+*.pyc

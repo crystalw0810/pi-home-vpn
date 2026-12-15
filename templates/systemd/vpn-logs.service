@@ -1,0 +1,24 @@
+[Unit]
+Description=Summarise sing-box logs and upload to private GitHub repo (standalone; sing-box does not depend on this)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vpnlogs
+Group=vpnlogs
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/python3 /usr/local/lib/vpn-logs/vpn_logs.py
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=64
+TimeoutStartSec=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vpn-logs
+Environment=HOME=/var/lib/vpn-logs
+EnvironmentFile=-/etc/vpn-logs/repo.env

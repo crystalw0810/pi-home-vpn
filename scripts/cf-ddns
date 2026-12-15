@@ -1,0 +1,151 @@
+#!/bin/bash
+# Point the Cloudflare A record at this home's current public IPv4.
+# DNS only (proxied false). An orange cloud breaks REALITY.
+set -euo pipefail
+
+# On the Pi this is /etc/sing-box/cloudflare.env. Tests may point CF_ENV_FILE elsewhere.
+ENV_FILE=${CF_ENV_FILE:-/etc/sing-box/cloudflare.env}
+if [[ ! -r "$ENV_FILE" ]]; then
+  echo "missing ${ENV_FILE}" >&2
+  exit 1
+fi
+
+get_env() {
+  local key=$1 line value
+  line=$(grep -E -m 1 "^${key}=" "$ENV_FILE" || true)
+  value=${line#*=}
+  value=${value#\'}
+  value=${value%\'}
+  value=${value#\"}
+  value=${value%\"}
+  printf '%s' "$value"
+}
+
+CF_TOKEN=$(get_env CF_TOKEN)
+CF_ZONE_ID=$(get_env CF_ZONE_ID)
+NAME=$(get_env CF_RECORD)
+if [[ -z "$NAME" && -r /etc/sing-box/public_host ]]; then
+  NAME=$(tr -d '[:space:]' < /etc/sing-box/public_host)
+fi
+
+if [[ -z "$CF_TOKEN" || -z "$CF_ZONE_ID" || -z "$NAME" ]]; then
+  echo "Set CF_TOKEN, CF_ZONE_ID, and CF_RECORD in ${ENV_FILE}" >&2
+  exit 1
+fi
+if [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{20,200}$ ]]; then
+  echo "CF_TOKEN does not look like a Cloudflare API token" >&2
+  exit 1
+fi
+if [[ ! "$CF_ZONE_ID" =~ ^[a-fA-F0-9]{32}$ ]]; then
+  echo "CF_ZONE_ID should be the 32-character zone id" >&2
+  exit 1
+fi
+if [[ ! "$NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+  echo "CF_RECORD is not a hostname: ${NAME}" >&2
+  exit 1
+fi
+case "$NAME" in
+  *"<"*|*"YOUR_HOSTNAME"*|*"YOUR_DOMAIN"*|*"REPLACE_ME"*|example.com|*.example.com|*.example)
+    echo "Refusing to update DNS for an example name: ${NAME}" >&2
+    exit 1
+    ;;
+esac
+
+IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org || curl -4 -fsS --max-time 10 https://ifconfig.me || true)
+IP=${IP//[[:space:]]/}
+if [[ ! "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "no public ip" >&2
+  exit 1
+fi
+
+hdr=$(mktemp)
+body=$(mktemp)
+data=$(mktemp)
+chmod 600 "$hdr" "$body" "$data"
+trap 'rm -f "$hdr" "$body" "$data"' EXIT
+
+API="https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records"
+
+write_curl() {
+  local method=$1 url=$2 datafile=${3:-}
+  {
+    printf 'silent\n'
+    printf 'show-error\n'
+    printf 'max-time = 20\n'
+    printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN"
+    printf 'header = "Content-Type: application/json"\n'
+    printf 'url = "%s"\n' "$url"
+    if [[ -n "$method" ]]; then
+      printf 'request = "%s"\n' "$method"
+    fi
+    if [[ -n "$datafile" ]]; then
+      printf 'data = "@%s"\n' "$datafile"
+    fi
+    printf 'output = "%s"\n' "$body"
+  } > "$hdr"
+}
+
+write_curl "" "${API}?type=A&name=${NAME}"
+curl --config "$hdr"
+
+ids=$(mktemp)
+chmod 600 "$ids"
+trap 'rm -f "$hdr" "$body" "$data" "$ids"' EXIT
+if ! python3 - "$body" > "$ids" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+if not data.get("success"):
+    errors = data.get("errors") or []
+    for err in errors:
+        print(f"cloudflare error {err.get('code')}: {err.get('message')}", file=sys.stderr)
+    sys.exit(1)
+recs = data.get("result") or []
+if not recs:
+    print("")
+    print("")
+else:
+    print(recs[0].get("id", ""))
+    print(recs[0].get("content", ""))
+PY
+then
+  exit 1
+fi
+RID=$(sed -n '1p' "$ids")
+CUR=$(sed -n '2p' "$ids")
+if [[ -n "$RID" && ! "$RID" =~ ^[a-fA-F0-9]{32}$ ]]; then
+  echo "Cloudflare returned an unexpected record id. Nothing was changed." >&2
+  exit 1
+fi
+
+python3 - "$data" "$NAME" "$IP" <<'PY'
+import json, sys
+path, name, ip = sys.argv[1:]
+with open(path, "w") as fh:
+    json.dump(
+        {"type": "A", "name": name, "content": ip, "ttl": 60, "proxied": False},
+        fh,
+    )
+PY
+
+if [[ -z "$RID" ]]; then
+  write_curl POST "$API" "$data"
+  curl --config "$hdr"
+  echo "created ${NAME} -> ${IP}"
+elif [[ "$CUR" != "$IP" ]]; then
+  write_curl PUT "${API}/${RID}" "$data"
+  curl --config "$hdr"
+  echo "updated ${NAME} ${CUR} -> ${IP}"
+else
+  echo "unchanged ${NAME} = ${IP}"
+  exit 0
+fi
+
+python3 - "$body" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+if data.get("success"):
+    sys.exit(0)
+for err in data.get("errors") or []:
+    print(f"cloudflare error {err.get('code')}: {err.get('message')}", file=sys.stderr)
+sys.exit(1)
+PY

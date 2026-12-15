@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily VPN log upload
+
+[Timer]
+OnCalendar=*-*-* 00:10:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

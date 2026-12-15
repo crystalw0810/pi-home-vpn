@@ -1,0 +1,125 @@
+#!/bin/bash
+# usage: vpn-client-link <name> [host] [suffix]
+# Writes ~/vpn-clients/<name>/ standard vless link + QR
+# (v2rayNG, sing-box, V2Box, Hiddify)
+# and a Shadowrocket link + QR.
+set -euo pipefail
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "Run this as your normal user, not with sudo. It will ask for your password to read the key file." >&2
+  exit 1
+fi
+if [[ $# -lt 1 || $# -gt 3 ]]; then
+  echo "usage: vpn-client-link <name> [host] [suffix]" >&2
+  exit 1
+fi
+if ! command -v qrencode >/dev/null 2>&1; then
+  echo "qrencode is missing. On the Pi, run: sudo ./install.sh" >&2
+  exit 1
+fi
+
+N=$1
+if [[ ! "$N" =~ ^[a-z][a-z0-9_]{0,31}$ ]]; then
+  echo "invalid name: ${N}" >&2
+  exit 1
+fi
+
+H=${2:-}
+if [[ -z "$H" ]]; then
+  if [[ -r /etc/sing-box/public_host ]]; then
+    H=$(tr -d '[:space:]' < /etc/sing-box/public_host)
+  fi
+fi
+if [[ -z "$H" ]]; then
+  echo "No hostname yet. Finish the domain step, or pass the host:" >&2
+  echo "  vpn-client-link ${N} <YOUR_HOSTNAME>" >&2
+  exit 1
+fi
+case "$H" in
+  *"<"*|*"YOUR_"*|*"REPLACE_ME"*)
+    echo "hostname looks unfinished: ${H}" >&2
+    exit 1
+    ;;
+esac
+if [[ "$H" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  :
+elif [[ "$H" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+  :
+else
+  echo "host must be a hostname or an IPv4 address" >&2
+  exit 1
+fi
+
+S=""
+if [[ -n "${3:-}" ]]; then
+  if [[ ! "$3" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+    echo "suffix must be letters, numbers, dash, or underscore" >&2
+    exit 1
+  fi
+  S="-$3"
+fi
+
+tmp=$(mktemp)
+chmod 600 "$tmp"
+trap 'rm -f "$tmp"' EXIT
+# sudo only reads the root-only file. tee runs as this user so the temp file is not created by root.
+if ! sudo cat /etc/sing-box/secrets.env | tee "$tmp" >/dev/null; then
+  echo "Could not read /etc/sing-box/secrets.env" >&2
+  exit 1
+fi
+
+get_secret() {
+  local key=$1 line value
+  line=$(grep -E -m 1 "^${key}=" "$tmp" || true)
+  if [[ -z "$line" ]]; then
+    return 1
+  fi
+  value=${line#*=}
+  value=${value#\'}
+  value=${value%\'}
+  value=${value#\"}
+  value=${value%\"}
+  printf '%s' "$value"
+}
+
+U=$(get_secret "UUID_${N}" || true)
+PUBLIC_KEY=$(get_secret PUBLIC_KEY || true)
+SHORT_ID=$(get_secret SHORT_ID || true)
+SNI=$(get_secret SNI || true)
+if [[ -z "$U" ]]; then
+  echo "no user ${N}" >&2
+  exit 1
+fi
+if [[ -z "$PUBLIC_KEY" || -z "$SHORT_ID" || -z "$SNI" ]]; then
+  echo "secrets file is missing PUBLIC_KEY, SHORT_ID, or SNI" >&2
+  exit 1
+fi
+
+DEST="${HOME}/vpn-clients/${N}"
+mkdir -p "$DEST"
+chmod 700 "${HOME}/vpn-clients" "$DEST"
+
+L="vless://${U}@${H}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#home-${N}${S}"
+B=$(printf 'none:%s@%s:443' "$U" "$H" | base64 -w0 | tr -d '=')
+R="vless://${B}?remarks=home-${N}${S}&tls=1&peer=${SNI}&xtls=2&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&fp=chrome"
+
+echo "$L" > "${DEST}/${N}${S}.txt"
+qrencode -o "${DEST}/${N}${S}.png" -s 8 "$L"
+echo "$R" > "${DEST}/${N}${S}-shadowrocket.txt"
+qrencode -o "${DEST}/${N}${S}-shadowrocket.png" -s 8 "$R"
+chmod 600 "${DEST}/${N}${S}.txt" "${DEST}/${N}${S}.png" \
+  "${DEST}/${N}${S}-shadowrocket.txt" "${DEST}/${N}${S}-shadowrocket.png"
+
+echo "made ${N}"
+echo "  ${DEST}/${N}${S}.txt"
+echo "  ${DEST}/${N}${S}.png"
+echo "  ${DEST}/${N}${S}-shadowrocket.txt"
+echo "  ${DEST}/${N}${S}-shadowrocket.png"
+if [[ "$H" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "This link is tied to the IP address ${H}. If the home IP changes, run this command again."
+  echo "A hostname from the domain step keeps working when the IP changes."
+fi
+echo "Standard QR (v2rayNG, sing-box, V2Box, Hiddify):"
+qrencode -t UTF8 "$L" || echo "This window is too narrow for a QR. Open the PNG file."
+echo "Shadowrocket QR:"
+qrencode -t UTF8 "$R" || echo "This window is too narrow for a QR. Open the PNG file."

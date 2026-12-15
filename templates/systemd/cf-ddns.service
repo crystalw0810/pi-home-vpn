@@ -1,0 +1,7 @@
+[Unit]
+Description=Update Cloudflare DNS with home public IP
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cf-ddns
